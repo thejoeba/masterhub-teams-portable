@@ -30,7 +30,9 @@ anywhere, and it needs no Teams sign-in or API access of its own.
 
 ## Install
 
-1. Unzip `masterhub-teams-portable.zip` anywhere (Downloads is fine).
+1. Download `masterhub-teams-portable.zip` from the
+   [latest release](https://github.com/thejoeba/masterhub-teams-portable/releases/latest)
+   and unzip it anywhere (Downloads is fine).
 2. Double-click `omh-teams\setup.cmd`.
 
 Setup copies everything to `%LOCALAPPDATA%\omh-teams`, puts the icons and the starter config
@@ -41,7 +43,7 @@ If you already have an OpenMasterHUB `config.toml`, setup leaves it alone and wr
 Teams config beside it as `config.omh-teams.toml`. To use the Teams config instead, run
 `setup.cmd /replace`: your old config is saved as `config.before-omh-teams.toml` first.
 
-To update, unzip the new version and run its `setup.cmd` again.
+To update, download the latest release, unzip it and run its `setup.cmd` again.
 
 ## Uninstall
 
@@ -73,7 +75,7 @@ On Windows with Python 3.12 (the `py` launcher): run `build.cmd`. It compiles
 `src\winaudio\*.cs` with the .NET Framework compiler that ships with Windows (`csc.exe`),
 freezes `src\agent_main.py` with PyInstaller (with pycairo, Pillow and the winrt media
 packages) in a venv under `build\`, then writes `dist\omh-teams\` and
-`release\masterhub-teams-portable.zip`.
+`release\masterhub-teams-portable.zip` (attach that to a GitHub release; `release\` isn't committed).
 
 For testing next to another copy, these override the defaults: `omh-winaudio.exe --port N`
 with `OMH_WINAUDIO_PORT=N` for the agent, `OMH_HUB_PIPE` (the hub's named pipe),
