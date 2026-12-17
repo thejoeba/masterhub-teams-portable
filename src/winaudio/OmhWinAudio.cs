@@ -993,7 +993,12 @@ namespace OmhWinAudio
     // Runs on its own thread every ~3.5 s; it never switches Teams' view by itself.
     public static class TeamsChats
     {
-        const string ChatAppId = "86fcd49b-61a2-4701-b771-54728cd291fb"; // Teams' built-in Chat app id (rail button)
+        // Teams' built-in Chat app id, the rail button's AutomationId: it differs between builds (newer
+        // builds, with chats and channels combined, use the second). FindMain falls back to a Button
+        // named exactly "Chat" with a GUID-shaped AutomationId.
+        static readonly string[] ChatAppIds = { "86fcd49b-61a2-4701-b771-54728cd291fb", "3b64df9d-7e97-4d9c-ac5c-2e0a5d8e6f40" };
+        static readonly Regex GuidRx = new Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+        static string cChatId; // the AutomationId the rail button was found by
 
         static readonly string[] Presences = {
             "Be right back", "Appear away", "Do not disturb", "Out of office", "In a meeting", "In a call",
@@ -1054,12 +1059,14 @@ namespace OmhWinAudio
             return sb.Append('"').ToString();
         }
 
-        public class Chat { public string Title; public bool Unread; public string Presence; public AutomationElement Row; }
+        public class Chat { public string Title; public bool Unread; public string Presence; public bool Self; public AutomationElement Row; }
 
         // Row name examples:
         //   "Chat Alex Example Available Last message You: call me ... 9:29 AM"
         //   "Chat Sam Sample Has pinned messages Offline Last message ..."
         //   "Group chat Book Club Last message Jordan: just joined 5:02 PM"
+        // Guests and other tenants' people carry their organisation, "Chat Alex Kim (Contoso) Available ...",
+        // which stays in the title; your own self-chat adds "(You)" and is marked Self.
         public static Chat Parse(string name)
         {
             string n = (name ?? "").Trim();
@@ -1091,6 +1098,11 @@ namespace OmhWinAudio
                     }
             }
             if (Regex.IsMatch(n, "\\bUnread\\b")) c.Unread = true;
+            if (Regex.IsMatch(head, "\\s\\(You\\)(\\s|$)"))
+            {
+                c.Self = true;
+                head = Regex.Replace(head, "\\s\\(You\\)(?=\\s|$)", "").Trim();
+            }
             c.Title = head;
             return c;
         }
@@ -1101,7 +1113,7 @@ namespace OmhWinAudio
             {
                 try { string nm = cChatBtn.Current.Name; if (Win.Title(cHwnd).Length > 0) return true; } catch { }
             }
-            cHwnd = IntPtr.Zero; cWin = cChatBtn = null; nChatBtn = null;
+            cHwnd = IntPtr.Zero; cWin = cChatBtn = null; nChatBtn = null; cChatId = null;
             List<IntPtr> wins = Win.TeamsWindows();
             if (wins == null) return false;
             foreach (IntPtr h in wins)
@@ -1109,8 +1121,23 @@ namespace OmhWinAudio
                 try
                 {
                     AutomationElement w = AutomationElement.FromHandle(h);
-                    AutomationElement b = w.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, ChatAppId));
-                    if (b != null) { cHwnd = h; cWin = w; cChatBtn = b; return true; }
+                    AutomationElement b = null;
+                    foreach (string id in ChatAppIds)
+                    {
+                        b = w.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, id));
+                        if (b != null) break;
+                    }
+                    if (b == null)
+                        foreach (AutomationElement e in w.FindAll(TreeScope.Descendants, new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                            new PropertyCondition(AutomationElement.NameProperty, "Chat"))))
+                            if (GuidRx.IsMatch(e.Current.AutomationId ?? "")) { b = e; break; }
+                    if (b != null)
+                    {
+                        cHwnd = h; cWin = w; cChatBtn = b; cChatId = b.Current.AutomationId;
+                        Once("chatbtn:" + cChatId, "teams-chats: chat rail button " + cChatId);
+                        return true;
+                    }
                 }
                 catch { }
             }
@@ -1134,7 +1161,7 @@ namespace OmhWinAudio
         {
             try
             {
-                if (nChatBtn == null) nChatBtn = NativeUia.Find(cHwnd, ChatAppId);
+                if (nChatBtn == null && cChatId != null) nChatBtn = NativeUia.Find(cHwnd, cChatId);
                 if (nChatBtn != null)
                 {
                     string d = NativeUia.FullDescription(nChatBtn) ?? "";
@@ -1170,7 +1197,7 @@ namespace OmhWinAudio
                 if (!(n.StartsWith("Chat ") || n.StartsWith("Group chat ") || n.StartsWith("Meeting chat "))) continue;
                 Chat c = Parse(n);
                 c.Row = row;
-                if (c.Title.Length > 0) list.Add(c);
+                if (c.Title.Length > 0 && !c.Self) list.Add(c);
             }
             return list;
         }
