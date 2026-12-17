@@ -365,7 +365,9 @@ def avatar(name, group=False):
 
 
 def short_name(title, group=False):
-    """"Alex Kim" → "Alex K."; group chats ("Book Club") and other long titles are cut to fit a key."""
+    """"Alex Kim" → "Alex K."; group chats ("Book Club") and other long titles are cut to fit a key.
+    A trailing "(Org Name)", "(Guest)" or "(You)" is dropped first: "Alex Kim (Contoso)" → "Alex K."."""
+    title = re.sub(r"\s*\([^()]*\)\s*$", "", title) or title
     parts = title.split()
     if not group and 1 < len(parts) <= 3 and "," not in title and all(p[:1].isupper() for p in parts):
         return f"{parts[0]} {parts[-1][0]}."
