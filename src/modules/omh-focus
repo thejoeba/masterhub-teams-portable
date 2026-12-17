@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+"""Bring an app's window to the front, or run a launch command (Windows).
+
+usage: omh-focus <app> [launch command...]
+
+The Windows counterpart of platform/linux/omh-focus. <app> is an .exe name with * wildcards
+(chrome.exe, ms-teams*), or one of the Linux WM_CLASS names the core helpers pass, mapped in
+APPS. The most recently used visible window of that program comes up, restored if minimized.
+Windows only lets the foreground program hand focus over, so this joins the foreground
+window's input thread first (the trick omh-winaudio's teams_focus uses).
+"""
+import ctypes
+import fnmatch
+import os
+import subprocess
+import sys
+from ctypes import wintypes
+
+APPS = {"google-chrome": "chrome.exe", "com.anthropic.claude": "claude.exe", "jetbrains-studio": "studio64.exe",
+        "crx_ompifgpmddkgmclendfeacglnodjjndh": "ms-teams.exe"}  # the Teams web app on Linux → Teams desktop
+
+u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+u32.GetForegroundWindow.restype = wintypes.HWND
+k32.OpenProcess.restype = wintypes.HANDLE
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def exe_of(hwnd):
+    pid = wintypes.DWORD()
+    u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    h = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, n = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        ok = k32.QueryFullProcessImageNameW(wintypes.HANDLE(h), 0, buf, ctypes.byref(n))
+        return os.path.basename(buf.value).lower() if ok else ""
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
+
+
+def find(pattern):
+    """Visible, titled top-level windows of the program, front to back (EnumWindows' z-order)."""
+    found = []
+
+    def visit(hwnd, _):
+        if u32.IsWindowVisible(hwnd) and u32.GetWindowTextLengthW(hwnd) and not u32.GetWindow(hwnd, 4):  # GW_OWNER
+            if fnmatch.fnmatch(exe_of(hwnd), pattern):
+                found.append(hwnd)
+        return True
+    u32.EnumWindows(WNDENUMPROC(visit), 0)
+    return found
+
+
+def raise_window(hwnd):
+    if u32.IsIconic(hwnd):
+        u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    fg = u32.GetForegroundWindow()
+    me = k32.GetCurrentThreadId()
+    theirs = u32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = bool(theirs and theirs != me and u32.AttachThreadInput(me, theirs, True))
+    try:
+        u32.keybd_event(0x12, 0, 0, 0)  # a tap of Alt lifts the foreground lock too
+        u32.keybd_event(0x12, 0, 2, 0)
+        u32.BringWindowToTop(hwnd)
+        u32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            u32.AttachThreadInput(me, theirs, False)
+
+
+if len(sys.argv) < 2:
+    sys.exit(__doc__)
+pattern = APPS.get(sys.argv[1].lower(), sys.argv[1].lower())
+if not pattern.endswith(".exe") and "*" not in pattern:
+    pattern += ".exe"
+windows = find(pattern)
+if windows:
+    raise_window(windows[0])
+elif sys.argv[2:]:
+    subprocess.Popen(sys.argv[2:], creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS, close_fds=True)

@@ -1,0 +1,479 @@
+#!/usr/bin/python3
+"""Windows mic and volume on the MasterHUB knob rings, from omh-winaudio on this PC.
+
+usage: run by omh-agent as its "mic" module (Windows); also runs on its own.
+
+The Windows counterpart of platform/linux/omh-mics, with one mic instead of two:
+  knob 0 (bottom left)  ring: the default mic, green live, red muted (Teams' in-call mute counts).
+                        A press sends mic_toggle to omh-winaudio, which mutes the mic endpoint
+                        and unmutes Teams when Teams is muted; turns still run the config's
+                        actions. Without omh-winaudio a press mutes the default input instead.
+  the dial (screen)     as on the Linux setup: while media plays (a Windows media session in
+                        the Playing state, what the service's now-playing face shows), the
+                        service's now-playing face; otherwise the speaker volume. A volume change
+                        shows the volume for DIAL_SHOW seconds over now playing, and "Muted" stays
+                        while muted. The stock Windows service has no volume face, so this draws
+                        it: it holds the dial only meanwhile, at a low priority (alerts win), and
+                        passes turns and presses on to the dial's actions in config.toml.
+  play/pause key        (the home profile's now_playing key) while Windows has no media session
+                        at all, a faded play button instead of the service's empty face, as the
+                        Linux play_pause widget shows; a press still runs the key's own action.
+Knobs 1 and 2 are left to config.toml (their rings stay off). The mic ring is black while
+omh-winaudio isn't reachable.
+Every line from omh-winaudio is also written to RUNTIME/omh-winaudio.json, which
+omh-teams-watch reads for the Teams call and chats (omh-mics does the same on Linux).
+"""
+import json
+import os
+import select
+import socket
+import sys
+import threading
+import time
+import tomllib
+
+
+def _sibling(name):
+    """Load core/<name> (the helpers don't rely on sibling imports)."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (here, os.path.join(here, "..", "..", "core")):
+        path = os.path.join(d, name)
+        if os.path.isfile(path):
+            modname = name.removesuffix(".py")
+            loader = importlib.machinery.SourceFileLoader(modname, path)
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(modname, loader))
+            loader.exec_module(mod)
+            return mod
+    raise ImportError(name)
+
+
+plat = _sibling("omh_platform.py")
+
+HOME = "Desktop"
+MIC_KNOB = 0
+WIN_AUDIO_STALE = 25  # seconds without a line (omh-winaudio sends a heartbeat every 10 s)
+WIN_SHARE = os.path.join(plat.RUNTIME, "omh-winaudio.json")
+VOLUME_STOPS = [(0.0, (0x80, 0x00, 0xff)), (0.5, (0x00, 0x30, 0xff)), (1.0, (0x00, 0xff, 0xff))]
+FALLBACK_MUTE = {"mute": {"state": "toggle", "input": "default"}}
+BRIGHTNESS = 1
+COLOURS = {"live": "#00ff00", "muted": "#ff0000", "offline": "#000000"}
+DIAL, DIAL_SHOW, DIAL_PRIORITY = 240, 2.0, 2  # meeting/prod alerts claim the dial at 5
+MEDIA_POLL = 1.0  # seconds between looks at the Windows media sessions
+
+
+def draw_volume(volume, muted, turn):
+    """The dial's volume face: a 270° ring in the knob ring's colour, the level, and a caption."""
+    import math
+    import cairo
+    surf = cairo.ImageSurface(cairo.FORMAT_RGB24, DIAL, DIAL)
+    cr = cairo.Context(surf)
+    cr.translate(DIAL / 2, DIAL / 2)
+    cr.rotate(turn * math.pi / 180)
+    cr.translate(-DIAL / 2, -DIAL / 2)
+    cr.set_source_rgb(0.05, 0.05, 0.07)
+    cr.paint()
+    c, r = DIAL / 2, DIAL / 2 - 22
+    a0, sweep = math.radians(135), math.radians(270)
+    cr.set_line_width(16)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_source_rgb(0.22, 0.22, 0.25)
+    cr.arc(c, c, r, a0, a0 + sweep)
+    cr.stroke()
+    colour = volume_colour(volume, muted)
+    rgb = tuple(int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    if volume > 0:
+        cr.set_source_rgb(*rgb)
+        cr.arc(c, c, r, a0, a0 + sweep * max(0, min(100, volume)) / 100)
+        cr.stroke()
+
+    def centred(text, y, size, colour, bold=True):
+        cr.select_font_face("Segoe UI" if plat.WINDOWS else "Sans", cairo.FONT_SLANT_NORMAL,
+                            cairo.FONT_WEIGHT_BOLD if bold else cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(size)
+        e = cr.text_extents(text)
+        cr.move_to(c - e.x_advance / 2, y)
+        cr.set_source_rgb(*colour)
+        cr.show_text(text)
+    centred(f"{volume}%", c + 18, 52, (0.55, 0.55, 0.58) if muted else (1, 1, 1))
+    centred("Muted" if muted else "Volume", c + 58, 20, (1.0, 0.25, 0.2) if muted else (0.7, 0.7, 0.75), bold=muted)
+    return plat.to_jpeg(surf)
+
+
+def draw_idle_play(turn):
+    """The play/pause key with nothing to play: a faded play triangle, like Linux's play_pause."""
+    import math
+    import cairo
+    st = _sibling("omh_style.py")
+    k = 72
+    surf = cairo.ImageSurface(cairo.FORMAT_RGB24, k, k)
+    cr = cairo.Context(surf)
+    cr.translate(k / 2, k / 2)
+    cr.rotate(turn * math.pi / 180)
+    cr.translate(-k / 2, -k / 2)
+    cr.set_source_rgb(0, 0, 0)
+    cr.paint()
+    cx, cy, r = k / 2 + 3, k / 2, 20
+    cr.move_to(cx - r * 0.75, cy - r)
+    cr.line_to(cx + r, cy)
+    cr.line_to(cx - r * 0.75, cy + r)
+    cr.close_path()
+    cr.set_source_rgb(*st.FADED)
+    cr.fill()
+    return plat.to_jpeg(surf)
+
+
+def play_key():
+    """(page, index, press action) of the home profile's now_playing key, or None."""
+    try:
+        cfg = tomllib.load(open(plat.HUB_CONFIG, "rb"))
+        prof = next(p for p in cfg["profile"] if p["name"] == HOME)
+        for page in prof.get("page", []):
+            for key in page.get("key", []):
+                if (key.get("widget") or {}).get("kind") == "now_playing":
+                    return page.get("name"), key["index"], key.get("press")
+    except (OSError, ValueError, StopIteration, KeyError):
+        pass
+    return None
+
+
+def dial_actions():
+    """The dial's turn and press actions on the home profile (passed on while it's claimed)."""
+    try:
+        cfg = tomllib.load(open(plat.HUB_CONFIG, "rb"))
+        dial = next(p for p in cfg["profile"] if p["name"] == HOME).get("dial", {})
+        return {"cw": dial.get("cw"), "ccw": dial.get("ccw"), "down": dial.get("press")}
+    except (OSError, ValueError, StopIteration, KeyError):
+        return {}
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def volume_colour(volume, muted):
+    if muted:
+        return "#ff0000"
+    f = max(0, min(100, volume)) / 100
+    for (f0, c0), (f1, c1) in zip(VOLUME_STOPS, VOLUME_STOPS[1:]):
+        if f <= f1:
+            k = (f - f0) / (f1 - f0)
+            return "#" + "".join(f"{round(a + (b - a) * k):02x}" for a, b in zip(c0, c1))
+    return "#%02x%02x%02x" % VOLUME_STOPS[-1][1]
+
+
+def share_win(m):
+    try:
+        if m is None:
+            os.unlink(WIN_SHARE)
+            return
+        with open(WIN_SHARE + ".tmp", "w") as f:
+            json.dump(m, f)
+        os.replace(WIN_SHARE + ".tmp", WIN_SHARE)
+    except OSError:
+        pass
+
+
+WIN = {}  # "win": the newest omh-winaudio line (None while disconnected), "sock": its connection
+MEDIA = {"playing": False, "available": True}  # a session plays / any session exists (watch_media)
+
+
+def watch_media():
+    """Polls the Windows media sessions (as the service's now-playing face does) and wakes
+    main() when playback starts or stops. Without the winrt packages: never playing."""
+    try:
+        import asyncio
+        from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as Manager
+        from winrt.windows.media.control import GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status
+    except ImportError as e:
+        log(f"media: {e}; the dial shows the volume all the time")
+        return
+
+    async def poll():
+        manager = await Manager.request_async()
+        while True:
+            try:
+                sessions = list(manager.get_sessions())
+                playing = any(s.get_playback_info().playback_status == Status.PLAYING for s in sessions)
+            except OSError:
+                sessions, playing = [None], False
+            if (playing, bool(sessions)) != (MEDIA["playing"], MEDIA["available"]):
+                MEDIA["playing"], MEDIA["available"] = playing, bool(sessions)
+                WAKE()
+            await asyncio.sleep(MEDIA_POLL)
+    while True:
+        try:
+            asyncio.run(poll())
+        except Exception as e:
+            log(f"media: {type(e).__name__}: {e}; retrying")
+            MEDIA["playing"], MEDIA["available"] = False, True
+            time.sleep(10)
+WAKE_R, WAKE = None, None
+
+
+def watch_windows():
+    """Keeps a connection to omh-winaudio and puts each line in WIN["win"]; wakes main()."""
+    delay = 2
+    while True:
+        try:
+            with socket.create_connection(plat.WIN_AUDIO, timeout=5) as s:
+                s.settimeout(WIN_AUDIO_STALE)
+                WIN["sock"] = s
+                delay, buf = 2, b""
+                log("winaudio: connected")
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        raise ConnectionError("closed")
+                    buf += chunk
+                    *lines, buf = buf.split(b"\n")
+                    for line in lines:
+                        if line.strip():
+                            m = json.loads(line)
+                            m["_at"] = time.time()
+                            WIN["win"] = m
+                            share_win(m)
+                    WAKE()
+        except (OSError, ValueError, ConnectionError) as e:
+            if WIN.get("win"):
+                log(f"winaudio: {type(e).__name__}: {e}; reconnecting")
+            WIN["win"], WIN["sock"] = None, None
+            share_win(None)
+            WAKE()
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
+
+
+def send_win(cmd):
+    """Sends a command line to omh-winaudio while its feed is up; False if it can't."""
+    s, w = WIN.get("sock"), WIN.get("win")
+    if s is None or not w or time.time() - w["_at"] >= WIN_AUDIO_STALE:
+        return False
+    try:
+        s.sendall((json.dumps(cmd) + "\n").encode())
+        return True
+    except OSError:
+        return False
+
+
+def knob_turns():
+    try:
+        cfg = tomllib.load(open(plat.HUB_CONFIG, "rb"))
+        knobs = next(p for p in cfg["profile"] if p["name"] == HOME).get("knob", [])
+        k = next(k for k in knobs if k.get("index") == MIC_KNOB)
+        return {"cw": k.get("cw"), "ccw": k.get("ccw")}
+    except (OSError, ValueError, StopIteration, KeyError):
+        return {}
+
+
+class Hub:
+    def __init__(self):
+        self.sock = plat.hub_connect()
+        self.buf = b""
+        self.next_id = 1
+        self.pending = {}
+
+    def send(self, method, params=None, why=None):
+        rid = self.next_id
+        self.next_id += 1
+        if why:
+            self.pending[rid] = why
+        msg = {"id": rid, "method": method}
+        if params:
+            msg["params"] = params
+        self.sock.sendall((json.dumps(msg) + "\n").encode())
+
+    def messages(self, timeout, also=()):
+        ready = select.select([self.sock, *also], [], [], max(timeout, 0))[0]
+        self.ready = [f for f in ready if f is not self.sock]
+        if self.sock not in ready:
+            return []
+        chunk = self.sock.recv(1 << 20)
+        if not chunk:
+            raise ConnectionError("service closed the connection")
+        self.buf += chunk
+        lines = self.buf.split(b"\n")
+        self.buf = lines.pop()
+        return [json.loads(l) for l in lines if l.strip()]
+
+
+def start_windows_watch():
+    """Once per process: main() runs again after a hub reconnect."""
+    global WAKE_R, WAKE
+    if WAKE_R is None:
+        WAKE_R, WAKE = plat.wake_pair()
+        threading.Thread(target=watch_windows, name=threading.current_thread().name, daemon=True).start()
+        threading.Thread(target=watch_media, name=threading.current_thread().name, daemon=True).start()
+
+
+def main():
+    start_windows_watch()
+    hub = Hub()
+    turns = knob_turns()
+    claim = None
+    shown = {}
+    state = {MIC_KNOB: "offline"}
+
+    def show(force=False):
+        if claim is None:
+            return
+        for knob, s in state.items():
+            if force or shown.get(knob) != s:
+                hub.send("led", {"claim": claim, "zone": {"knob": knob}, "mode": "static", "color": COLOURS.get(s, s), "brightness": BRIGHTNESS})
+                shown[knob] = s
+
+    # The dial's volume face: claimed only while it shows (DIAL_SHOW s after a change, or muted).
+    dial = {"claim": None, "pending": False, "until": 0.0, "turn": 0, "level": None, "drawn": None}
+    dial_do = dial_actions()
+
+    def dial_level():
+        w = WIN.get("win")
+        if w and time.time() - w["_at"] < WIN_AUDIO_STALE and w.get("volume") is not None:
+            return (w["volume"], bool(w.get("muted")))
+        return None
+
+    def dial_show():
+        """Claim the dial if needed and draw the current level on it."""
+        lvl = dial_level()
+        if lvl is None:
+            return
+        if dial["claim"] is None:
+            if not dial["pending"]:
+                dial["pending"] = True
+                hub.send("claim", {"name": f"omh-winmic volume {os.getpid()}", "program": "omh-winmic",
+                                   "controls": {"dial": True}, "apps": [], "priority": DIAL_PRIORITY}, why="dial")
+            return
+        if dial["drawn"] != (lvl, dial["turn"]):
+            hub.send("frame", {"claim": dial["claim"], "target": 255, "jpeg": draw_volume(*lvl, dial["turn"])})
+            dial["drawn"] = (lvl, dial["turn"])
+
+    def dial_release():
+        if dial["claim"] is not None:
+            hub.send("release", {"claim": dial["claim"]})
+        dial.update(claim=None, drawn=None)
+
+    def dial_wanted():
+        """The volume face: while muted, while nothing plays, and DIAL_SHOW s after a change."""
+        lvl = dial["level"]
+        return bool(lvl) and (lvl[1] or not MEDIA["playing"] or time.time() < dial["until"])
+
+    def apply_win():
+        w = WIN.get("win")
+        if w and time.time() - w["_at"] < WIN_AUDIO_STALE:
+            if w.get("mic_muted") is not None:
+                state[MIC_KNOB] = "muted" if w["mic_muted"] or w.get("teams_muted") else "live"
+        else:
+            state[MIC_KNOB] = "offline"
+        show()
+        lvl = dial_level()
+        if lvl != dial["level"]:
+            changed = dial["level"] is not None and lvl is not None  # not at start or on (re)connect
+            dial["level"] = lvl
+            if changed:
+                dial["until"] = time.time() + DIAL_SHOW
+        if dial_wanted():
+            dial_show()
+        elif dial["claim"] is not None:
+            dial_release()  # back to now playing
+
+    # The play/pause key: a faded play button while Windows has no media session at all.
+    pk = play_key()
+    play = {"claim": None, "pending": False, "turn": 0, "drawn": None, "here": False}
+
+    def play_update():
+        wanted = pk is not None and play["here"] and not MEDIA["available"]
+        if wanted and play["claim"] is None and not play["pending"]:
+            play["pending"] = True
+            hub.send("claim", {"name": f"omh-winmic play {os.getpid()}", "program": "omh-winmic",
+                               "controls": {"keys": [pk[1]]}, "apps": [], "priority": 1}, why="play")
+        elif wanted and play["claim"] is not None and play["drawn"] != play["turn"]:
+            hub.send("frame", {"claim": play["claim"], "target": pk[1], "jpeg": draw_idle_play(play["turn"])})
+            play["drawn"] = play["turn"]
+        elif not wanted and play["claim"] is not None:
+            hub.send("release", {"claim": play["claim"]})
+            play.update(claim=None, drawn=None)
+
+    def set_page(st):
+        play["here"] = pk is not None and st.get("profile") == HOME and st.get("page") == pk[0]
+        play_update()
+
+    hub.send("claim", {"name": f"omh-winmic {os.getpid()}", "program": "omh-winmic",
+                       "controls": {"knobs": [MIC_KNOB], "leds": [{"knob": MIC_KNOB}]},
+                       "apps": [], "priority": 3}, why="claim")
+    hub.send("get_state", why="state")
+    while True:
+        now = time.time()
+        wait = WIN_AUDIO_STALE
+        if dial["claim"] is not None and dial["until"] > now:
+            wait = min(wait, dial["until"] - now)
+        msgs = hub.messages(wait, (WAKE_R,))
+        if WAKE_R in hub.ready:
+            plat.drain(WAKE_R)
+            apply_win()
+            play_update()
+        for msg in msgs:
+            if msg.get("type") == "response":
+                why = hub.pending.pop(msg.get("id"), None)
+                if why == "claim":
+                    claim = (msg.get("result") or {}).get("claim")
+                    log(f"claimed knob {MIC_KNOB} and the rings (claim {claim})")
+                    show(force=True)
+                    apply_win()
+                elif why == "state":
+                    set_page(msg.get("result") or {})
+                elif why == "play":
+                    pc = (msg.get("result") or {}).get("claim")
+                    play.update(pending=False, drawn=None)
+                    if pc is not None and play["claim"] is None:
+                        play["claim"] = pc
+                    elif pc is not None:
+                        hub.send("release", {"claim": pc})
+                    play_update()
+                elif why == "dial":
+                    dial.update(claim=(msg.get("result") or {}).get("claim"), pending=False, drawn=None)
+                    dial_show()
+                continue
+            event, data = msg.get("event"), msg.get("data") or {}
+            if event == "claim" and data.get("claim") == claim:
+                show(force=True)  # the rings came back from an alert
+            elif event == "state":
+                set_page(data)
+            elif event == "claim" and play["claim"] is not None and data.get("claim") == play["claim"]:
+                play["turn"], play["drawn"] = data.get("key_turn", 0), None
+                play_update()
+            elif (event == "input" and data.get("control") == "key" and data.get("event") == "down"
+                  and play["claim"] is not None and data.get("claim") == play["claim"]):
+                if pk[2]:
+                    hub.send("run_action", {"action": pk[2]})  # the key's own press, passed on
+            elif event == "claim" and dial["claim"] is not None and data.get("claim") == dial["claim"]:
+                dial["turn"] = data.get("dial_turn", 0)
+                dial["drawn"] = None
+                dial_show()  # the dial came back from an alert, or turned
+            elif event == "input" and data.get("control") == "knob" and data.get("index") == MIC_KNOB and data.get("claim") == claim:
+                ev = data.get("event")
+                if ev in ("cw", "ccw") and turns.get(ev):
+                    hub.send("run_action", {"action": turns[ev]})
+                elif ev == "down" and not send_win({"cmd": "mic_toggle"}):
+                    hub.send("run_action", {"action": FALLBACK_MUTE})
+            elif event == "input" and data.get("control") == "dial" and dial["claim"] is not None and data.get("claim") == dial["claim"]:
+                action = dial_do.get(data.get("event"))  # the dial's own actions, passed on
+                if action:
+                    hub.send("run_action", {"action": action})
+                    dial["until"] = time.time() + DIAL_SHOW
+        if dial["claim"] is not None and not dial_wanted():
+            dial_release()  # back to now playing
+        w = WIN.get("win")
+        if w and time.time() - w["_at"] >= WIN_AUDIO_STALE:
+            apply_win()  # the feed went quiet without closing: show it as offline
+            if dial["claim"] is not None and dial_level() is None:
+                dial_release()
+
+
+if __name__ == "__main__":
+    while True:
+        try:
+            main()
+        except (ConnectionError, OSError) as e:
+            log(f"hub connection: {e}; retrying in 5 s")
+            time.sleep(5)

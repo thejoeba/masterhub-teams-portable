@@ -1,0 +1,243 @@
+# omh-teams starter config for OpenMasterHUB (masterhub-teams-portable), written by setup.cmd.
+# Your old config, if you had one, is next to this file (see setup.cmd's message).
+#
+# Desktop  Apps page: Teams (key 1) opens Teams and the People page; during a call the key
+#          below it shows "Call" (omh-agent draws it). Key 10 is play/pause and what's playing.
+# People   your Teams chats: add a key per person or group (see the example there). Unread
+#          chats from anyone without a key show up on row 2 by themselves.
+# Call     mute, camera, raise hand (hold it for reactions), share and leave, plus who's in
+#          the call; omh-agent shows whether mute and camera are on.
+# Keys are numbered from 0, left to right and top to bottom, 5 per row (key 1 is the second key).
+
+[leds]
+knob_mute_red = true
+
+# ───────────────────────────── Desktop (default profile) ─────────────────────────────
+[[profile]]
+name = "Desktop"
+color = "#5B6170"
+about = "Teams, and play/pause."
+
+[[profile.page]]
+name = "Apps"
+# Key 6: during a Teams call, the Call key (under Teams), drawn by omh-agent.
+# Key 10: play/pause; while nothing is playing, omh-agent shows a faded play button.
+
+[[profile.page.key]]
+index = 1
+label = "Teams"
+background = "#5b5fc7"
+press = { cmd = "start \"\" msteams: & \"%LOCALAPPDATA%\\OpenMasterHUB\\masterhubd.exe\" ctl profile People" }
+
+[[profile.page.key]]
+index = 10
+widget = { kind = "now_playing" }
+press = { keys = "playpause" }
+
+[profile.dial]
+# omh-agent shows the volume here while nothing plays, and for 2 s after a change.
+widget = { kind = "now_playing" }
+cw = { volume = "+2" }
+ccw = { volume = "-2" }
+press = { mute = "toggle" }
+
+# Bottom-left knob: its ring shows the mic (green live, red muted); a press mutes the mic.
+[[profile.knob]]
+index = 0
+cw = { keys = "ctrl+tab" }
+ccw = { keys = "ctrl+shift+tab" }
+press = { mute = { state = "toggle", input = "default" } }
+
+[[profile.knob]]
+index = 1
+cw = { keys = "alt+tab" }
+ccw = { keys = "alt+shift+tab" }
+
+[[profile.roller]]
+side = "left"
+away = { keys = "up" }
+toward = { keys = "down" }
+
+[[profile.roller]]
+side = "right"
+away = { keys = "pageup" }
+toward = { keys = "pagedown" }
+
+# ───────────── People: Teams chats, opened in the Teams app ─────────────
+[[profile]]
+name = "People"
+base = "Desktop"
+color = "#5b5fc7"
+about = "Teams chats; press a key to open that chat in the Teams app."
+# Row 1 (keys 0-4) is yours to fill. Row 2 (keys 5-9) is a buffer: omh-agent puts unread
+# chats from people without a key there, newest first; a press opens the chat.
+#
+# To add a person, replace one of the blank keys below with something like this. The label is
+# matched against the chat's name in Teams' chat list (the whole label, else its first word),
+# so a key shows that person's presence dot and turns purple with "new" while their chat is
+# unread; a press opens the chat. The image is optional (a square PNG in the icons folder).
+#
+#   [[profile.page.key]]
+#   index = 0
+#   label = "Alex Example"
+#   image = "@ICONS@/people/alex.png"
+#   press = { cmd = "start \"\" msteams:" }
+#
+# (A press on a key whose chat is in Teams' chat list opens that chat; the cmd is the fallback.)
+
+[[profile.page]]
+name = "Chats"
+
+[[profile.page.key]]
+index = 0
+background = "#000000"
+
+[[profile.page.key]]
+index = 1
+background = "#000000"
+
+[[profile.page.key]]
+index = 2
+background = "#000000"
+
+[[profile.page.key]]
+index = 3
+background = "#000000"
+
+[[profile.page.key]]
+index = 4
+background = "#000000"
+
+[[profile.page.key]]
+index = 5
+background = "#000000"
+
+[[profile.page.key]]
+index = 6
+background = "#000000"
+
+[[profile.page.key]]
+index = 7
+background = "#000000"
+
+[[profile.page.key]]
+index = 8
+background = "#000000"
+
+[[profile.page.key]]
+index = 9
+background = "#000000"
+
+[[profile.page.key]]
+index = 10
+label = "Home"
+image = "@ICONS@/home.png"
+background = "#3a3a46"
+press = { profile = "Desktop" }
+
+[[profile.page.key]]
+index = 11
+background = "#000000"
+
+[[profile.page.key]]
+index = 12
+background = "#000000"
+
+[[profile.page.key]]
+index = 13
+background = "#000000"
+
+[[profile.page.key]]
+index = 14
+background = "#000000"
+
+# ───────────── Call: Teams call controls ─────────────
+[[profile]]
+name = "Call"
+base = "Desktop"
+color = "#5b5fc7"
+about = "Teams call controls; mic and camera show their state (omh-agent)."
+# Raise hand (key 2): a tap raises or lowers your hand; hold it for half a second for the
+# reactions (Like, Love, Applause, Laugh, Surprised) on the top row, then tap one.
+# Keys 6-9 and 12-14: the people in the call.
+
+[[profile.page]]
+name = "Call"
+
+[[profile.page.key]]
+index = 0
+label = "Mic"
+image = "@ICONS@/teams/mic.png"
+background = "#3a3a46"
+press = { keys = "ctrl+shift+m" }
+
+[[profile.page.key]]
+index = 1
+label = "Camera"
+image = "@ICONS@/teams/camera.png"
+background = "#3a3a46"
+press = { keys = "ctrl+shift+o" }
+
+[[profile.page.key]]
+index = 2
+label = "Raise hand"
+image = "@ICONS@/teams/hand.png"
+background = "#3a3a46"
+press = { keys = "ctrl+shift+k" }
+
+[[profile.page.key]]
+index = 3
+label = "Share"
+image = "@ICONS@/teams/share.png"
+background = "#3a3a46"
+press = { keys = "ctrl+shift+e" }
+
+[[profile.page.key]]
+index = 4
+label = "Leave"
+image = "@ICONS@/teams/leave.png"
+background = "#a4262c"
+press = { keys = "ctrl+shift+h" }
+
+[[profile.page.key]]
+index = 5
+background = "#000000"
+
+[[profile.page.key]]
+index = 6
+background = "#000000"
+
+[[profile.page.key]]
+index = 7
+background = "#000000"
+
+[[profile.page.key]]
+index = 8
+background = "#000000"
+
+[[profile.page.key]]
+index = 9
+background = "#000000"
+
+[[profile.page.key]]
+index = 10
+label = "Home"
+image = "@ICONS@/home.png"
+background = "#3a3a46"
+press = { profile = "Desktop" }
+
+[[profile.page.key]]
+index = 11
+background = "#000000"
+
+[[profile.page.key]]
+index = 12
+background = "#000000"
+
+[[profile.page.key]]
+index = 13
+background = "#000000"
+
+[[profile.page.key]]
+index = 14
+background = "#000000"

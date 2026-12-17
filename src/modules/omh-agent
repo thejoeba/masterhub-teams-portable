@@ -1,0 +1,173 @@
+#!/usr/bin/python3 -I
+"""The MasterHUB helper agent: every omh-* helper as a module in one process.
+
+usage: omh-agent [--list]   (runs as the omh-agent user service)
+
+Each module is one of the helper scripts in this folder, loaded once and run in its own thread;
+if its main() returns or raises, it restarts after RETRY seconds, so one module failing never
+takes the others down. Log lines are prefixed with the module's name.
+
+Modules are portable (they only talk to the hub socket, the omh-tabs Chrome extension and
+web services) or platform modules, which do one platform-specific job and get a sibling for
+each other platform:
+
+  focus   which app is focused, to follow it with a hub page   linux: omh-follow (X11)
+  mic     this PC's mic state on the knob ring                  linux: omh-mics (PipeWire)
+                                                                windows: omh-winmic (omh-winaudio)
+
+A platform module with no implementation for this platform is skipped with a log line. The
+portable modules still shell out to two small platform commands, omh-focus (raise a window)
+and omh-web (open a URL in a Chrome profile), which need their own version per platform.
+
+agent.toml next to config.toml (~/.config/openmasterhub, %APPDATA%/openmasterhub on Windows)
+can turn modules off:  disabled = ["mic"]
+
+In this portable bundle it runs frozen, as omh-agent.exe (see agent_main.py), with the module
+scripts in the modules folder beside it.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import threading
+import time
+import tomllib
+
+BIN = os.path.dirname(os.path.abspath(__file__))
+# In a checkout of the repo the agent lives in core/ and platform modules in platform/<os>/;
+# installed, everything sits side by side in one folder (~/.local/bin on Linux).
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SEARCH = [BIN, os.path.join(ROOT, "core")] + [os.path.join(ROOT, "platform", p) for p in ("linux", "windows", "mac")]
+CONFIG = (os.path.join(os.environ["APPDATA"], "openmasterhub", "agent.toml") if sys.platform == "win32"
+          else os.path.expanduser("~/.config/openmasterhub/agent.toml"))
+RETRY = 5
+
+# name: {platform: script}; "any" runs everywhere.
+MODULES = {
+    "teams": {"any": "omh-teams-watch"},
+    "focus": {"linux-x11": "omh-follow"},
+    "mic": {"linux": "omh-mics", "windows": "omh-winmic"},
+}
+
+
+def platform():
+    """The most specific platform names first, e.g. ["linux-x11", "linux", "any"]."""
+    if sys.platform.startswith("linux"):
+        names = ["linux"]
+        if os.environ.get("XDG_SESSION_TYPE") == "x11" or (os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY")):
+            names.insert(0, "linux-x11")
+    elif sys.platform == "darwin":
+        names = ["mac"]
+    elif sys.platform == "win32":
+        names = ["windows"]
+    else:
+        names = [sys.platform]
+    return names + ["any"]
+
+
+class Prefixed:
+    """stderr that starts each line with the writing thread's module name."""
+
+    def __init__(self, raw):
+        self.raw = raw
+        self.lock = threading.Lock()
+        self.fresh = {}
+
+    def write(self, s):
+        name = threading.current_thread().name
+        out = []
+        for part in s.splitlines(keepends=True):
+            if self.fresh.get(name, True):
+                out.append(f"[{name}] ")
+            out.append(part)
+            self.fresh[name] = part.endswith("\n")
+        with self.lock:
+            self.raw.write("".join(out))
+            self.raw.flush()
+        return len(s)
+
+    def flush(self):
+        self.raw.flush()
+
+
+def load(name, script):
+    path = next((os.path.join(d, script) for d in SEARCH if os.path.isfile(os.path.join(d, script))), os.path.join(BIN, script))
+    modname = "omh_" + name
+    loader = importlib.machinery.SourceFileLoader(modname, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(modname, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def before(name, mod):
+    """What a script's own __main__ block did before main()."""
+    if name == "teams":
+        try:
+            os.unlink(mod.IN_CALL_FILE)
+        except FileNotFoundError:
+            pass
+
+
+def run(name, script):
+    mod = None
+    while True:
+        try:
+            if mod is None:
+                mod = load(name, script)
+                before(name, mod)
+            mod.main()
+            print(f"main() returned; restarting in {RETRY} s", file=sys.stderr)
+        except SystemExit as e:
+            print(f"exited ({e.code}); restarting in {RETRY * 6} s", file=sys.stderr)
+            time.sleep(RETRY * 5)
+        except Exception as e:
+            print(f"{type(e).__name__}: {e}; restarting in {RETRY} s", file=sys.stderr)
+        time.sleep(RETRY)
+
+
+def plan():
+    try:
+        disabled = set(tomllib.load(open(CONFIG, "rb")).get("disabled", []))
+    except (OSError, ValueError):
+        disabled = set()
+    here = platform()
+    chosen, skipped = {}, {}
+    for name, impls in MODULES.items():
+        script = next((impls[p] for p in here if p in impls), None)
+        if name in disabled:
+            skipped[name] = "disabled in agent.toml"
+        elif script is None:
+            skipped[name] = f"nothing for {here[0]} yet"
+        else:
+            chosen[name] = script
+    return here, chosen, skipped
+
+
+def main():
+    here, chosen, skipped = plan()
+    if sys.argv[1:] == ["--list"]:
+        print(f"platform: {', '.join(here)}")
+        for name, script in chosen.items():
+            print(f"  {name:10} {script}")
+        for name, why in skipped.items():
+            print(f"  {name:10} skipped: {why}")
+        return
+    if sys.stderr is None:  # pythonw (Windows logon task): no console, so log to a file
+        log_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "openmasterhub")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "omh-agent.log")
+        if os.path.exists(log_path) and os.path.getsize(log_path) > 2 << 20:
+            os.replace(log_path, log_path + ".old")
+        sys.stdout = sys.stderr = open(log_path, "a", encoding="utf-8", buffering=1)
+        print(time.strftime("%Y-%m-%d %H:%M:%S omh-agent started"), file=sys.stderr)
+    sys.stderr = Prefixed(sys.stderr)
+    for name, why in skipped.items():
+        print(f"{name}: skipped, {why}", file=sys.stderr)
+    for name, script in chosen.items():
+        threading.Thread(target=run, args=(name, script), name=name, daemon=True).start()
+    while True:
+        time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main()

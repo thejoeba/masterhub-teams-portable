@@ -1,0 +1,4 @@
+# omh-agent (masterhub-teams-portable). Its modules: teams (Teams keys, People and Call
+# pages) and mic (the mic ring on the bottom-left knob, the volume on the dial and the faded
+# play button). To turn one off:  disabled = ["mic"]
+disabled = []

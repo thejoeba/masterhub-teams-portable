@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""Open a Teams link (meeting or chat) in the Teams desktop app, or just bring Teams up (Windows).
+
+usage: omh-teams [link]
+
+The Windows counterpart of platform/linux/omh-teams, which drives the Teams web app: here a
+https://teams.microsoft.com/l/... or https://teams.cloud.microsoft/l/... link becomes msteams:/l/...
+"""
+import os
+import re
+import sys
+
+link = sys.argv[1] if len(sys.argv) > 1 else ""
+m = re.match(r"https://teams\.(?:microsoft\.com|cloud\.microsoft|live\.com)(/l/.*)", link)
+os.startfile("msteams:" + m.group(1) if m else (link if link.startswith("msteams:") else "msteams:"))

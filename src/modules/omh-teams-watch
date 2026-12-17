@@ -1,0 +1,848 @@
+#!/usr/bin/python3 -I
+"""Teams on the MasterHUB: unread badges, presence, and live call keys.
+
+usage: omh-teams-watch          (runs as the omh-teams-watch user service)
+
+Every few seconds this reads the Teams app's page through the omh-tabs extension (read-only)
+and draws:
+  Apps    the Teams key (2) with a red unread-chat count while there is one, and the Beeper
+          key (3) likewise, its icon blinking while anything is unread, from Beeper Desktop's local API (token in beeper.token; read-only:
+          unread counts of chats that are not muted, archived or low priority); during a Teams
+          call, key 6 (under Teams) shows "Call" and takes you to it (Teams up, Call profile);
+          with no Linux call but the Windows PC's Teams in one (omh-winaudio, via omh-mics), it
+          shows that call marked "Windows"; a tap brings its meeting up there and opens Call here,
+          which then drives the Windows call (omh-winaudio commands; kick sends teams_kick);
+  People  each person's key with a presence dot, a purple frame plus "new" while their chat
+          is unread, and a green frame plus "in call" while they are in your call; people in
+          the call who have no key fill the spare keys (11..13), after unread chats that
+          have no key (newest first; a press opens them);
+  Call    mute and camera showing whether they are on, while in a call, and the people in
+          the call on the free keys (their People photo when they have a key; a tap does
+          nothing). Holding one for KICK_HOLD seconds arms it (it
+          turns red, "Kick?", while still held) for KICK_ARMED seconds after release; a press while armed removes that person from the
+          meeting through the People panel (organizer or presenter only).
+          Raise hand (key 2): a tap raises or lowers the hand; holding it for REACT_HOLD
+          seconds swaps the top row for Teams' meeting reactions (Like, Love, Applause, ...;
+          the Windows call's own list when omh-winaudio reports teams_reactions). A tap on
+          one sends it; any other key, or REACT_TIMEOUT seconds, puts the row back.
+A People key whose chat is in Teams' chat list opens it by clicking it there (no reload);
+other presses run the key's own press from config.toml, so they work as before.
+
+With no Teams web app here, the chat list, unread and presence come from the Windows PC's
+Teams instead (omh-winaudio's teams_chats, via omh-mics), and a People tap sends
+teams_open_chat: the same features for a Windows user, where omh-winaudio runs locally.
+
+While a call is on, $XDG_RUNTIME_DIR/omh-teams-in-call exists; omh-follow then shows the
+Call profile whenever Teams is focused. When a call starts with Teams already in front, or
+ends while Call is showing, this switches the profile itself.
+"""
+import base64
+import glob
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+import threading
+import tomllib
+import urllib.request
+import zlib
+
+import cairo
+
+
+def _sibling(name):
+    """Load a sibling module (the helpers run with python -I, so no sibling imports): next to
+    this script's real path (a checkout), else ~/.local/bin (installed)."""
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, name) if os.path.isfile(os.path.join(here, name)) else os.path.expanduser("~/.local/bin/" + name)
+    modname = name.removesuffix(".py")
+    loader = importlib.machinery.SourceFileLoader(modname, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(modname, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+plat = _sibling("omh_platform.py")
+
+CONFIG = plat.HUB_CONFIG
+RUNTIME = plat.RUNTIME
+IN_CALL_FILE = os.path.join(RUNTIME, "omh-teams-in-call")
+MASTERHUBD = plat.MASTERHUBD
+HOME, APPS, PEOPLE, CALL = "Desktop", "Apps", "People", "Call"
+PEOPLE_BUFFER = [9, 8, 7, 6, 5]  # People row 2, given up last key first
+TEAMS_KEY, BEEPER_KEY, CALL_KEY = 1, 3, 6  # on Apps; 6 is under Teams (key 2's switch misses presses), Outlook is 8
+BEEPER_API = "http://127.0.0.1:23373/v1/chats?limit=100"
+BEEPER_TOKEN = plat.config_path("beeper.token")
+CALL_MUTE, CALL_CAMERA = 0, 1  # on Call
+KICK_ICON = plat.config_path("icons/teams/kick.png")
+HAND_KEY = 2  # on Call
+REACT_HOLD, REACT_TIMEOUT = 0.5, 8.0
+REACTIONS = ["Like", "Love", "Applause", "Laugh", "Surprised"]  # Teams' meeting reactions, in its order
+REACT_ICONS = {"like": "like", "love": "heart", "heart": "heart", "applause": "applause", "laugh": "laugh", "surprised": "surprised"}
+POLL = 4
+WIN_KICK_DRY_RUN = False  # dry run found "Remove from meeting" on a real participant 12-10
+WIN_POLL = 0.5  # how often to look at omh-mics' copy of the Windows feed (a stat; reread on change)
+# Call page keys whose Linux keystroke would go to the wrong machine in a Windows call
+WIN_CALL_CMDS = {0: "teams_mute_toggle", 1: "teams_camera_toggle", 2: "teams_hand_toggle", 3: "teams_share", 4: "teams_leave"}
+WIN_SHARE = os.path.join(RUNTIME, "omh-winaudio.json")  # omh-mics' copy of the Windows PC's audio feed
+WIN_AUDIO = plat.WIN_AUDIO  # omh-winaudio on this PC
+WIN_STALE = 25
+KICK_HOLD = 0.8
+KICK_ARMED = 3.0
+BLINK = 0.6
+KEY = 72
+TEAMS_PATTERNS = ["https://teams.cloud.microsoft/*", "https://teams.microsoft.com/*"]
+TEAMS_CLASS = "crx_ompifgpmddkgmclendfeacglnodjjndh"
+TEAMS_EXE = "ms-teams.exe"  # Windows: the Teams desktop app
+
+LEAF = "[role='treeitem']:not(:has([role='treeitem']))"
+TITLE = "[id^='title-chat-list-item']"
+PRESENCES = {  # Teams' presence label → dot colour
+    "Available": (0.36, 0.75, 0.29),
+    "Away": (0.98, 0.73, 0.0), "Be right back": (0.98, 0.73, 0.0), "Appear away": (0.98, 0.73, 0.0),
+    "Busy": (0.80, 0.18, 0.18), "In a call": (0.80, 0.18, 0.18), "In a meeting": (0.80, 0.18, 0.18),
+    "Presenting": (0.80, 0.18, 0.18), "Do not disturb": (0.80, 0.18, 0.18), "Focusing": (0.80, 0.18, 0.18),
+    "Out of office": (0.70, 0.35, 0.75),
+}
+OFFLINE = (0.55, 0.55, 0.58)
+QUERY = {
+    "chatBadge": "[data-tid='app-layout-area--nav'] [aria-label^='Chat']:has([class*='badge' i]) [class*='badge' i]",
+    "unread": f"{LEAF}:has([data-tid='unread']) {TITLE}",
+    "withPresence": f"{LEAF}:has([data-tid='presence-badge']) {TITLE}",
+    "chats": f"{LEAF} {TITLE}",
+    "hangup": "#hangup-button, [data-tid='hangup-main-btn'], [data-tid='call-hangup'], [data-tid='hangup-button']",
+    "mic": "#microphone-button, [data-tid='microphone-button']",
+    "camera": "#video-button, [data-tid='video-button'], [data-tid='camera-button']",
+    "participants": "[data-tid='participant-info-nametag']",
+}
+for name in PRESENCES:
+    QUERY[f"p:{name}"] = f"{LEAF}:has([data-tid='presence-badge'][aria-label='{name}']) {TITLE}"
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def load_follow():
+    """omh-follow's X11 helpers, for which window is focused (Linux only)."""
+    if plat.WINDOWS:
+        return None
+    path = os.path.expanduser("~/.local/bin/omh-follow")
+    loader = importlib.machinery.SourceFileLoader("omh_follow", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("omh_follow", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+# ── Teams page ──
+def query_teams():
+    for path in plat.tabs_endpoints():
+        try:
+            with plat.tabs_connect(path, 8) as s:
+                s.sendall(json.dumps({"query": QUERY, "patterns": TEAMS_PATTERNS}).encode() + b"\n")
+                reply = json.loads(s.makefile("rb").readline() or b"{}")
+        except (OSError, ValueError):
+            continue
+        if reply.get("found"):
+            return reply.get("results") or {}
+    return None
+
+
+def tabs_request(req, timeout=20):
+    for path in plat.tabs_endpoints():
+        try:
+            with plat.tabs_connect(path, timeout) as s:
+                s.sendall(json.dumps({**req, "patterns": TEAMS_PATTERNS}).encode() + b"\n")
+                reply = json.loads(s.makefile("rb").readline() or b"{}")
+        except (OSError, ValueError):
+            continue
+        if reply.get("found") or reply.get("done"):
+            return reply
+    return {}
+
+
+def kick(name):
+    """Remove `name` from the call: People panel → their More options → Remove from meeting
+    → confirm (when Teams asks), then close the panel again if this opened it."""
+    css = name.replace("\\", "\\\\").replace("'", "\\'")
+    row = f"[data-tid='participantsInCall-{css}']"
+    panel = tabs_request({"query": {"p": "[data-tid='calling-right-side-panel']"}}, 8)
+    opened = not (panel.get("results") or {}).get("p")
+    steps = ([{"selector": "#roster-button", "action": "click"}] if opened else []) + [
+        {"selector": row, "action": "hover", "timeout": 5000},
+        {"selector": f"{row} [aria-label='More options'], {row} [title='More options']", "action": "click"},
+        {"selector": "[role='menuitem']", "text": "Remove from meeting", "action": "click"},
+        {"selector": "[role='dialog'] button, [role='alertdialog'] button", "text": "Remove", "action": "click", "timeout": 2000},
+    ]
+    r = tabs_request({"steps": steps})
+    done = r.get("done", 0) - (1 if opened else 0)
+    log(f"kick: {done} of 4 steps")  # 3 when Teams removes without asking
+    if opened:
+        tabs_request({"steps": [{"selector": "#roster-button", "action": "click"}]}, 8)
+    return done >= 3
+
+
+def react(name):
+    """Send a meeting reaction in the Teams web app: React, then the reaction by its label.
+    Not yet tried in a real web call (so far only Windows calls)."""
+    css = name.replace("\\", "\\\\").replace("'", "\\'")
+    r = tabs_request({"steps": [
+        {"selector": "[data-tid='reaction-menu-button'], #reaction-menu-button, button[aria-label='React']", "action": "click"},
+        {"selector": f"[aria-label='{css}'], [title='{css}']", "action": "click", "timeout": 3000},
+    ]})
+    log(f"react: {r.get('done', 0)} of 2 steps")
+
+
+def reaction_face(name):
+    icon = REACT_ICONS.get(name.lower())
+    path = plat.config_path(f"icons/teams/reactions/{icon}.png") if icon else None
+    return {"label": name, "background": "#3a3a46", **({"image": path} if path else {})}
+
+
+def click_chat(title):
+    """Click this chat in Teams' chat list and bring Teams up; False if it isn't there."""
+    for path in plat.tabs_endpoints():
+        try:
+            with plat.tabs_connect(path, 8) as s:
+                s.sendall(json.dumps({"click": {"selector": TITLE, "text": title}, "patterns": TEAMS_PATTERNS}).encode() + b"\n")
+                if json.loads(s.makefile("rb").readline() or b"{}").get("found"):
+                    # Chrome can't raise its own window under GNOME (focus-stealing prevention),
+                    # so the chat would open behind whatever is in front: raise it ourselves.
+                    plat.spawn("omh-focus", TEAMS_CLASS)
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def beeper_unread():
+    """Unread messages in Beeper chats that would notify; 0 if Beeper or its token is missing."""
+    try:
+        token = open(BEEPER_TOKEN).read().strip()
+        req = urllib.request.Request(BEEPER_API, headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            chats = json.load(r).get("items") or []
+    except (OSError, ValueError):
+        return 0
+    total = 0
+    for c in chats:
+        if c.get("isMuted") or c.get("isArchived") or c.get("isLowPriority"):
+            continue
+        total += c.get("unreadCount") or (1 if c.get("isMarkedUnread") else 0)
+    return total
+
+
+def titles(results, name):
+    return [e.get("text", "").strip() for e in results.get(name) or [] if isinstance(e, dict)]
+
+
+def read_state(results):
+    """{chat_unread, unread: set of titles, presence: {title: colour}, in_call, muted, camera}."""
+    badge = next((t for t in titles(results, "chatBadge") if t), "")
+    digits = "".join(c for c in badge if c.isdigit())
+    presence = {t: OFFLINE for t in titles(results, "withPresence")}
+    for name, colour in PRESENCES.items():
+        for t in titles(results, f"p:{name}"):
+            presence[t] = colour
+    mic = (results.get("mic") or [{}])[0] if results.get("mic") else None
+    cam = (results.get("camera") or [{}])[0] if results.get("camera") else None
+    in_call = bool(results.get("hangup"))
+    return {
+        "chats": titles(results, "chats"),
+        "chat_unread": int(digits) if digits else (1 if badge else 0),
+        "unread": set(titles(results, "unread")),
+        "presence": presence,
+        "in_call": in_call,
+        "muted": in_call and mic is not None and mic.get("label", "").lower().startswith("unmute"),
+        "participants": sorted({n for n in titles(results, "participants") if n}) if in_call else [],
+        "camera": in_call and cam is not None and "turn camera off" in cam.get("label", "").lower(),
+    }
+
+
+def win_call():
+    """The Windows PC's Teams call, {"muted": bool}, or None when it isn't in one (or can't tell)."""
+    try:
+        with open(WIN_SHARE) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if time.time() - m.get("_at", 0) >= WIN_STALE or not m.get("teams_in_meeting"):
+        return None
+    return {"muted": bool(m.get("teams_muted")), "camera": bool(m.get("teams_camera")),
+            "participants": sorted(m.get("teams_participants") or []), "reactions": m.get("teams_reactions") or REACTIONS}
+
+
+def win_teams():
+    """The Windows PC's Teams chat list, in read_state's shape, or None when it has none."""
+    try:
+        with open(WIN_SHARE) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    chats = m.get("teams_chats")
+    if time.time() - m.get("_at", 0) >= WIN_STALE or (chats is None and m.get("teams_chat_unread") is None):
+        return None
+    out = {"chat_unread": m.get("teams_chat_unread") or 0}
+    if chats is not None:  # Teams lists chats only once its Chat view has been shown; until then, the badge alone
+        out.update(chats=[c["title"] for c in chats], unread={c["title"] for c in chats if c.get("unread")},
+                   presence={c["title"]: PRESENCES.get(c["presence"], OFFLINE) for c in chats if c.get("presence")})
+    return out
+
+
+def win_command(cmd):
+    """Sends one command line to omh-winaudio on the Windows PC."""
+    try:
+        with socket.create_connection(WIN_AUDIO, timeout=3) as s:
+            s.sendall((json.dumps(cmd) + "\n").encode())
+            # Stay until it has answered with a line: omh-winaudio drops a client that closed
+            # before it read the client's buffered command.
+            end = time.time() + 1.5
+            try:
+                while time.time() < end:
+                    s.settimeout(max(end - time.time(), 0.05))
+                    if not s.recv(4096):
+                        break
+            except socket.timeout:
+                pass
+    except OSError as e:
+        log(f"winaudio: {cmd}: {e}")
+
+
+# Teams' avatar colours (background, initials), picked per name the way Teams picks per person.
+AVATAR_COLOURS = [("#ebd3e1", "#5f2749"), ("#f5d3df", "#75233e"), ("#c7d3e7", "#092553"), ("#dcdcf4", "#3b3d7a"),
+                  ("#fbded8", "#823c2d"), ("#cfe0d7", "#224832"), ("#d1ebde", "#1e603c"), ("#e6ecdd", "#51623b")]
+AVATAR_SIZE = 192
+GROUP_ICON = plat.config_path("icons/teams/people.png")  # Teams' people icon, white, for group chats
+
+
+def initials(name):
+    """"Alex Example" → "AE", "Alex Kim (Guest)" → "AK", "Jordan" → "J"."""
+    words = [w for w in re.sub(r"\(.*?\)", " ", name).split() if w[:1].isalnum()]
+    return (words[0][0] + (words[-1][0] if len(words) > 1 else "")).upper() if words else "?"
+
+
+def avatar(name, group=False):
+    """A Teams-style avatar for a chat with no People key: a person's initials, or Teams' people
+    icon for a group chat, in a coloured circle. Drawn once into the runtime folder; returns its path."""
+    text = "group" if group else initials(name)
+    bg, fg = AVATAR_COLOURS[zlib.crc32(name.lower().encode()) % len(AVATAR_COLOURS)]
+    path = os.path.join(RUNTIME, "omh-avatars", f"{text}-{bg[1:]}.png")
+    if os.path.exists(path):
+        return path
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, AVATAR_SIZE, AVATAR_SIZE)
+    cr = cairo.Context(surf)
+    r = AVATAR_SIZE / 2
+    cr.arc(r, r, r, 0, 2 * 3.141592653589793)
+    cr.set_source_rgb(*rgb(bg))
+    cr.fill()
+    cr.set_source_rgb(*rgb(fg))
+    if group and os.path.exists(GROUP_ICON):
+        icon = cairo.ImageSurface.create_from_png(GROUP_ICON)
+        k = AVATAR_SIZE * 0.58 / icon.get_width()
+        cr.translate(r - icon.get_width() * k / 2, r - icon.get_height() * k / 2)
+        cr.scale(k, k)
+        cr.mask_surface(icon, 0, 0)
+    else:
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(AVATAR_SIZE * (0.42 if len(text) > 1 else 0.5))
+        ext = cr.text_extents(text)
+        cr.move_to(r - ext.x_bearing - ext.width / 2, r - ext.y_bearing - ext.height / 2)
+        cr.show_text(text)
+    surf.write_to_png(path + ".tmp")
+    os.replace(path + ".tmp", path)
+    return path
+
+
+def short_name(title, group=False):
+    """"Alex Kim" → "Alex K."; group chats ("Book Club") and other long titles are cut to fit a key."""
+    parts = title.split()
+    if not group and 1 < len(parts) <= 3 and "," not in title and all(p[:1].isupper() for p in parts):
+        return f"{parts[0]} {parts[-1][0]}."
+    return title if len(title) <= 12 else title[:11].rstrip(" ,") + "…"
+
+
+# People key labels that match no chat title by name: label -> the chat's title in Teams.
+CHAT_ALIASES = {}  # e.g. {"Family": "The Example Family"}
+
+
+def chat_for(label, names):
+    """The chat title in `names` for a People key's label: an alias, the whole label, else the
+    first name."""
+    alias = CHAT_ALIASES.get(label)
+    if alias in names:
+        return alias
+    low = label.lower()
+    for t in names:
+        if low in t.lower() and " " in label:
+            return t
+    for t in names:
+        first = t.split()[0].lower() if t.split() else ""
+        if first == low:
+            return t
+    return None
+
+
+# ── drawing ──
+def rgb(hex_colour):
+    h = hex_colour.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+to_jpeg = plat.to_jpeg
+image_surface = plat.image_surface
+
+
+def load_style():
+    import importlib.machinery
+    import importlib.util
+    return _sibling("omh_style.py")
+
+
+style = load_style()
+
+
+def draw_key(key, turn, dot=None, badge=None, frame=None, note=None, label=None, hide_icon=False, faded=False):
+    """A key like the hub draws it (omh_style: label on top, icon below), plus the extras."""
+    surf = cairo.ImageSurface(cairo.FORMAT_RGB24, KEY, KEY)
+    cr = cairo.Context(surf)
+    cr.translate(KEY / 2, KEY / 2)
+    cr.rotate(turn * 3.141592653589793 / 180)
+    cr.translate(-KEY / 2, -KEY / 2)
+    bg = rgb(key["background"]) if key.get("background") else style.BG
+    style.background(cr, frame or bg)
+    if frame:
+        cr.set_source_rgb(*bg)
+        cr.rectangle(4, 4, KEY - 8, KEY - 8)
+        cr.fill()
+    text = label if label is not None else key.get("label", "")
+    has_icon = bool(key.get("image")) and os.path.exists(key["image"])
+    style.label(cr, text, has_icon, rgb=style.FADED if faded else style.FG)
+    if has_icon and not hide_icon:
+        style.icon(cr, image_surface(key["image"], 4 * style.ICON), style.FADED_ALPHA if faded else 1.0)
+    if dot:
+        style.dot(cr, dot, bg)
+    if badge:
+        style.badge(cr, badge)
+    if note:
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(9)
+        cr.set_source_rgb(1, 1, 1)
+        cr.move_to(style.ICON_X - 4, KEY - 3)
+        cr.show_text(note)
+    return to_jpeg(surf)
+
+
+def draw_call_key(key, turn, on, on_label, off_label, off_colour):
+    """Mute/camera: the key's own colour and icon when on; when off, the off colour and label,
+    and the icon's -off twin (mic.png -> mic-off.png, as Teams shows it) if there is one."""
+    shown = dict(key)
+    if not on:
+        shown["background"] = off_colour
+        img = key.get("image") or ""
+        off = img.removesuffix(".png") + "-off.png"
+        if img.endswith(".png") and os.path.exists(off):
+            shown["image"] = off
+    return draw_key(shown, turn, label=on_label if on else off_label)
+
+
+# ── hub ──
+class Hub:
+    def __init__(self):
+        self.sock = plat.hub_connect()
+        self.buf = b""
+        self.next_id = 1
+        self.pending = {}
+
+    def send(self, method, params=None, why=None):
+        rid = self.next_id
+        self.next_id += 1
+        if why:
+            self.pending[rid] = why
+        msg = {"id": rid, "method": method}
+        if params:
+            msg["params"] = params
+        self.sock.sendall((json.dumps(msg) + "\n").encode())
+
+    def messages(self, timeout):
+        if not select.select([self.sock], [], [], max(timeout, 0))[0]:
+            return []
+        chunk = self.sock.recv(1 << 20)
+        if not chunk:
+            raise ConnectionError("service closed the socket")
+        self.buf += chunk
+        lines = self.buf.split(b"\n")
+        self.buf = lines.pop()
+        return [json.loads(l) for l in lines if l.strip()]
+
+
+def page_keys(cfg, profile, page=None):
+    for p in cfg.get("profile", []):
+        if p.get("name") == profile:
+            for pg in p.get("page", []):
+                if page is None or pg.get("name") == page:
+                    return {k["index"]: k for k in pg.get("key", [])}
+    return {}
+
+
+def ctl_profile(name):
+    plat.ctl_profile(name, wait=True)
+
+
+def main():
+    cfg = tomllib.load(open(CONFIG, "rb"))
+    apps_keys = page_keys(cfg, HOME, APPS)
+    people_keys = {i: k for i, k in page_keys(cfg, PEOPLE).items() if k.get("label") and i < 10}  # the top two rows
+    # The top two rows (the bottom row is the stats row): empty keys first, then row 2 as a
+    # buffer, last key first, whose people give way to unread chats from people not on the page.
+    spare_keys = [i for i in range(10) if i not in people_keys] + [i for i in PEOPLE_BUFFER if i in people_keys]
+    call_keys = page_keys(cfg, CALL)
+    call_free = [i for i in range(10) if not call_keys.get(i, {}).get("label")]  # the top two rows
+    call_people = {}  # Call page key → the People key it stands for
+    call_callers = {}  # Call page key → the caller's name in Teams
+    down_at = {}  # key → when it went down
+    armed = {}  # Call page key → (caller, until)
+    armed_by_hold = set()  # keys armed by the hold still going on
+    reacting_until = 0.0  # while in the future, the Call page's top row is the reactions
+    hand_opened = False  # the Raise hand hold still going on has opened the reactions
+    follow = load_follow()
+    dpy = follow.x.XOpenDisplay(None) if follow else None
+    root = follow.x.XDefaultRootWindow(dpy) if dpy else None
+
+    hub = Hub()
+    name = f"omh-teams-watch {os.getpid()}"
+    beeper = 0
+    blink_on, next_blink = True, 0.0
+    st = {"participants": [], "chats": [], "chat_unread": 0, "unread": set(), "presence": {}, "in_call": False, "muted": False, "camera": False}
+    have_teams = False
+    teams_source = None  # "linux" (the Teams web app here) or "windows" (omh-winaudio's Teams)
+    win = None  # the Windows PC's Teams call, from win_call()
+    view, claim, wanted, turn, profile = None, None, None, 0, None
+    claimed_keys = []
+    drawn = {}
+    people_chat = {}  # People key → its chat's title in Teams' list
+
+    def view_for(state):
+        prof, page = state.get("profile"), state.get("page")
+        if prof == HOME and page == APPS:
+            return "apps"
+        return {PEOPLE: "people", CALL: "call"}.get(prof)
+
+    def faces():
+        """{key index: jpeg-producing args} for the current view; keys left out are not claimed."""
+        out = {}
+        if view == "apps":
+            if st["chat_unread"] and TEAMS_KEY in apps_keys:
+                out[TEAMS_KEY] = ("key", apps_keys[TEAMS_KEY], {"badge": st["chat_unread"]})
+            if st["in_call"] and not apps_keys.get(CALL_KEY, {}).get("label"):
+                face = {"label": "Muted" if st["muted"] else "Call", "background": "#a4262c" if st["muted"] else "#1f7a3a"}
+                if TEAMS_KEY in apps_keys:
+                    face["image"] = apps_keys[TEAMS_KEY].get("image")
+                out[CALL_KEY] = ("key", face, {})
+            elif not st["in_call"] and win and not apps_keys.get(CALL_KEY, {}).get("label"):
+                # No Linux call, but the Windows PC's Teams is in one: show that, marked Windows.
+                face = {"label": "Muted" if win["muted"] else "Call", "background": "#a4262c" if win["muted"] else "#1f7a3a",
+                        "image": (apps_keys.get(TEAMS_KEY) or {}).get("image")}
+                out[CALL_KEY] = ("key", face, {"note": "Windows"})
+            elif not st["in_call"] and not apps_keys.get(CALL_KEY, {}).get("label"):
+                # Not in a call: a faded Teams "Call" key, so the slot reads as idle, not empty.
+                face = {"label": "Call", "image": (apps_keys.get(TEAMS_KEY) or {}).get("image")}
+                out[CALL_KEY] = ("key", face, {"faded": True})
+            if beeper and BEEPER_KEY in apps_keys:
+                out[BEEPER_KEY] = ("key", apps_keys[BEEPER_KEY], {"badge": beeper, "hide_icon": not blink_on})
+        elif view == "people" and have_teams:
+            names = st["chats"]
+            people_chat.clear()
+            in_call = set(st["participants"])
+            for i, k in people_keys.items():
+                chat = chat_for(k["label"], names)
+                caller = chat_for(k["label"], in_call)
+                if chat is None and caller is None:
+                    continue
+                in_call.discard(caller)
+                extra = {}
+                if chat is not None:
+                    people_chat[i] = chat
+                    extra["dot"] = st["presence"].get(chat)
+                if chat in st["unread"]:
+                    extra.update(frame=(0.36, 0.37, 0.78), note="new")
+                elif caller:
+                    extra.update(frame=(0.20, 0.62, 0.30), note="in call")
+                out[i] = ("key", k, extra)
+            favourites = set(people_chat.values())
+            others = [c for c in st["chats"] if c in st["unread"] and c not in favourites]
+            busy = {i for i, spec in out.items() if spec[2].get("note")}  # its own unread or call
+            spare = iter([i for i in spare_keys if i not in busy])
+            for chat, i in zip(others, spare):
+                people_chat[i] = chat
+                group = chat not in st["presence"]  # a group chat (or a person Teams shows no presence for)
+                out[i] = ("key", {"label": short_name(chat, group), "background": "#000000", "image": avatar(chat, group)},
+                          {"frame": (0.36, 0.37, 0.78), "note": "new"})
+            for i, caller in zip(spare, sorted(in_call)):
+                out[i] = ("key", {"label": short_name(caller), "background": "#000000", "image": avatar(caller)}, {"frame": (0.20, 0.62, 0.30)})
+        elif view == "call" and (st["in_call"] or win):
+            cs = st if st["in_call"] else win  # the Linux call first, else the Windows PC's
+            call_people.clear()
+            call_callers.clear()
+            if not st["in_call"]:  # claim the keystroke keys too: they become commands to Windows
+                for i in WIN_CALL_CMDS:
+                    if i in call_keys and i not in (CALL_MUTE, CALL_CAMERA):
+                        out[i] = ("key", call_keys[i], {})
+            for i, caller in zip(call_free, cs["participants"]):
+                call_callers[i] = caller
+                pk = next((j for j, k in people_keys.items() if chat_for(k["label"], [caller])), None)
+                if i in armed and armed[i][0] == caller and armed[i][1] > time.time():
+                    out[i] = ("key", {"label": f"Kick {caller.split()[0]}?", "background": "#a4262c", "image": KICK_ICON}, {})
+                    continue
+                if pk is not None:
+                    call_people[i] = pk
+                    out[i] = ("key", people_keys[pk], {})
+                else:
+                    parts = caller.split()
+                    short = parts[0] + (f" {parts[-1][0]}." if len(parts) > 1 else "")
+                    out[i] = ("key", {"label": short, "background": "#000000", "image": avatar(caller)}, {})
+            if CALL_MUTE in call_keys:
+                out[CALL_MUTE] = ("call", call_keys[CALL_MUTE], (not cs["muted"], "Mic on", "Muted", "#3a3a46"))
+            if CALL_CAMERA in call_keys:
+                out[CALL_CAMERA] = ("call", call_keys[CALL_CAMERA], (cs["camera"], "Camera on", "Camera off", "#3a3a46"))
+            if HAND_KEY in call_keys:  # claimed in both calls: a tap and a hold do different things
+                out[HAND_KEY] = ("key", call_keys[HAND_KEY], {})
+            if reacting_until > time.time():
+                for i, name in enumerate(reactions()[:10]):
+                    out[i] = ("key", reaction_face(name), {})
+        return out
+
+    def render(spec):
+        kind, key, extra = spec
+        if kind == "key":
+            return draw_key(key, turn, **extra)
+        return draw_call_key(key, turn, *extra)
+
+    def sync(force=False):
+        """Claim exactly the keys that need a face, and draw the ones that changed."""
+        nonlocal claim, wanted, claimed_keys
+        want = faces()
+        keys = sorted(want)
+        if keys != claimed_keys:
+            if claim is not None:
+                hub.send("release", {"claim": claim})
+            claim, claimed_keys = None, keys
+            drawn.clear()
+            wanted = (view, tuple(keys)) if keys else None
+            if keys:
+                hub.send("claim", {"name": name, "controls": {"keys": keys}, "apps": [], "priority": 4}, why=wanted)
+            return
+        if claim is None:
+            return
+        for i, spec in want.items():
+            sig = (repr(spec), turn)
+            if force or drawn.get(i) != sig:
+                hub.send("frame", {"claim": claim, "target": i, "jpeg": render(spec)})
+                drawn[i] = sig
+
+    def reactions():
+        return (win or {}).get("reactions") or REACTIONS if not st["in_call"] else REACTIONS
+
+    def press_for(i):
+        source = {"apps": apps_keys, "people": people_keys, "call": call_keys}.get(view, {})
+        return (source.get(i) or {}).get("press")
+
+    def teams_focused():
+        if plat.WINDOWS:
+            return plat.foreground_exe() == TEAMS_EXE
+        if not dpy:
+            return False
+        _, instance = follow.active_window(dpy, root)
+        return instance == TEAMS_CLASS
+
+    hub.send("get_state", why="state")
+    next_poll = 0.0
+    next_win, win_mtime = 0.0, None
+    while True:
+        now = time.time()
+        if now >= next_poll:
+            next_poll = now + POLL
+            beeper = beeper_unread()
+            results = query_teams()
+            have_teams = results is not None
+            was_in_call = st["in_call"]
+            wt = None if have_teams else win_teams()  # no Teams here: the Windows PC's Teams
+            teams_source = "linux" if have_teams else ("windows" if wt else None)
+            if wt:
+                have_teams = True
+                st.update(wt, in_call=False, muted=False, camera=False, participants=[])
+            elif have_teams:
+                new = read_state(results)
+                # A call window alone has no chat list; keep what the main window last showed.
+                if not results.get("chats"):
+                    new["chats"], new["presence"], new["unread"] = st["chats"], st["presence"], st["unread"]
+                st.update(new)
+            else:
+                st.update(chat_unread=0, in_call=False, muted=False, camera=False)
+            if st["in_call"] != was_in_call:
+                if st["in_call"]:
+                    open(IN_CALL_FILE, "w").close()
+                    if teams_focused():
+                        ctl_profile(CALL)
+                else:
+                    try:
+                        os.unlink(IN_CALL_FILE)
+                    except FileNotFoundError:
+                        pass
+                    if profile == CALL:
+                        ctl_profile(HOME)
+            sync()
+        if now >= next_win:
+            next_win = now + WIN_POLL
+            try:
+                mtime = os.stat(WIN_SHARE).st_mtime
+            except OSError:
+                mtime = None
+            fresh = win_call() if mtime is not None else None
+            if mtime != win_mtime or (win is None) != (fresh is None):
+                win_mtime, was_win = mtime, win is not None
+                win = fresh
+                if was_win and not win and not st["in_call"] and profile == CALL:
+                    ctl_profile(HOME)  # the Windows call ended while its Call page was up
+                sync()
+        blinking = view == "apps" and beeper > 0
+        if blinking and now >= next_blink:
+            blink_on, next_blink = not blink_on, now + BLINK
+            sync()
+        elif not blinking:
+            blink_on = True
+        for i, since in list(down_at.items()):
+            if view == "call" and i in call_callers and i not in armed and now - since >= KICK_HOLD:
+                armed[i] = (call_callers[i], float("inf"))  # until the key is let go
+                armed_by_hold.add(i)
+                sync()
+        for i in [i for i, (_, until) in armed.items() if until <= now]:
+            del armed[i]
+            sync()
+        if view == "call" and HAND_KEY in down_at and not hand_opened and now - down_at[HAND_KEY] >= REACT_HOLD:
+            hand_opened, reacting_until = True, now + REACT_TIMEOUT
+            sync()
+        if reacting_until and now >= reacting_until:
+            reacting_until = 0.0
+            sync()
+        holds = [s + KICK_HOLD for i, s in down_at.items() if view == "call" and i in call_callers and i not in armed]
+        if view == "call" and HAND_KEY in down_at and not hand_opened:
+            holds.append(down_at[HAND_KEY] + REACT_HOLD)
+        if reacting_until:
+            holds.append(reacting_until)
+        wake = min([next_poll, next_win] + ([next_blink] if blinking else []) + [u for _, u in armed.values() if u != float("inf")] + holds)
+        for msg in hub.messages(wake - time.time()):
+            if msg.get("type") == "response":
+                why = hub.pending.pop(msg.get("id"), None)
+                result = msg.get("result") or {}
+                if why == "state":
+                    profile = result.get("profile")
+                    view = view_for(result)
+                    sync()
+                elif why is not None:
+                    if why == wanted and claim is None:
+                        claim = result.get("claim")
+                        sync(force=True)
+                    elif result.get("claim") is not None:
+                        hub.send("release", {"claim": result.get("claim")})
+                continue
+            event, data = msg.get("event"), msg.get("data") or {}
+            if event == "state":
+                profile = data.get("profile")
+                new_view = view_for(data)
+                if new_view != view:
+                    view = new_view
+                    sync()
+            elif event == "claim" and data.get("claim") == claim and claim is not None:
+                if data.get("key_turn", 0) != turn:
+                    turn = data.get("key_turn", 0)
+                    sync(force=True)
+            elif event == "input" and data.get("control") == "key" and data.get("event") == "up":
+                i = data.get("index")
+                held = down_at.pop(i, None)
+                if view == "call" and i == HAND_KEY and held is not None and claim is not None and data.get("claim") == claim:
+                    if hand_opened:  # this hold opened the reactions: leave them up
+                        hand_opened = False
+                    elif not reacting_until:  # a tap: raise or lower the hand
+                        if not st["in_call"] and win:
+                            threading.Thread(target=win_command, args=({"cmd": "teams_hand_toggle"},), daemon=True).start()
+                        elif press_for(i):
+                            hub.send("run_action", {"action": press_for(i)})
+                    continue
+                if view != "call" or claim is None or data.get("claim") != claim or i not in call_callers:
+                    continue
+                caller = call_callers[i]
+                if i in armed_by_hold:
+                    armed_by_hold.discard(i)
+                    armed[i] = (caller, time.time() + KICK_ARMED)
+                elif i in armed and armed[i][0] == caller and armed[i][1] > time.time():
+                    del armed[i]
+                    sync()
+                    log(f"kick: removing a participant (key {i})")
+                    if st["in_call"]:
+                        threading.Thread(target=kick, args=(caller,), daemon=True).start()
+                    else:
+                        threading.Thread(target=win_command, args=({"cmd": "teams_kick", "name": caller, "dry_run": WIN_KICK_DRY_RUN},), daemon=True).start()
+            elif event == "input" and data.get("control") == "key" and data.get("event") == "down":
+                if claim is None or data.get("claim") != claim:
+                    continue
+                i = data.get("index")
+                down_at[i] = time.time()
+                if view == "call" and reacting_until:  # the reactions are up: send one, or close them
+                    names = reactions()[:10]
+                    reacting_until = 0.0
+                    down_at.pop(i, None)
+                    if i < len(names):
+                        log(f"react: {names[i]}")
+                        if st["in_call"]:
+                            threading.Thread(target=react, args=(names[i],), daemon=True).start()
+                        elif win:
+                            threading.Thread(target=win_command, args=({"cmd": "teams_react", "reaction": names[i]},), daemon=True).start()
+                    sync()
+                    continue
+                if view == "call" and i == HAND_KEY:
+                    continue  # decided on release (a tap) or by the hold (the reactions)
+                if view == "call" and i in call_callers:
+                    continue  # decided on release: a long hold arms a kick, a tap does nothing
+                if view == "apps" and i == CALL_KEY and not st["in_call"]:
+                    if win:  # the Windows PC's call: bring its meeting window up there, and the Call page here
+                        threading.Thread(target=win_command, args=({"cmd": "teams_focus"},), daemon=True).start()
+                        ctl_profile(CALL)
+                    continue  # idle: nothing to go to
+                if view == "apps" and i == CALL_KEY and st["in_call"]:
+                    plat.spawn("omh-focus", TEAMS_CLASS)
+                    ctl_profile(CALL)
+                    continue
+                if view == "call" and not st["in_call"] and win and i in WIN_CALL_CMDS:
+                    threading.Thread(target=win_command, args=({"cmd": WIN_CALL_CMDS[i]},), daemon=True).start()
+                    continue
+                if view == "people" and i in people_chat and teams_source == "windows":
+                    threading.Thread(target=win_command, args=({"cmd": "teams_open_chat", "title": people_chat[i]},), daemon=True).start()
+                    continue
+                if view == "people" and i in people_chat and click_chat(people_chat[i]):
+                    continue
+                action = press_for(i)
+                if action:
+                    hub.send("run_action", {"action": action})
+
+
+if __name__ == "__main__":
+    try:
+        os.unlink(IN_CALL_FILE)
+    except FileNotFoundError:
+        pass
+    while True:
+        try:
+            main()
+        except (ConnectionError, OSError) as e:
+            log(f"hub connection: {e}; retrying in 5 s")
+            time.sleep(5)
