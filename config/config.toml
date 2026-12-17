@@ -26,6 +26,7 @@ name = "Apps"
 [[profile.page.key]]
 index = 1
 label = "Teams"
+image = "@ICONS@/teams/teams.png"
 background = "#5b5fc7"
 press = { cmd = "start \"\" msteams: & \"%LOCALAPPDATA%\\OpenMasterHUB\\masterhubd.exe\" ctl profile People" }
 

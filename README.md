@@ -6,9 +6,11 @@ community MasterHUB service, installed separately):
 
 - **Teams key** with a red count of unread chats; a press opens Teams and the People page.
   During a call, the key under it shows **Call** and takes you to the call controls.
-- **People page**: your Teams chats. Give a person or group a key (see the example in
-  config.toml) and it shows their presence dot and turns purple with "new" while their chat
-  is unread. Unread chats from people without a key appear on the second row by themselves.
+- **People page**: your Teams chats. Until you give anyone a key, your most recent chats fill
+  the page, with initials (or a group icon) and presence dots; a press opens the chat. Give a
+  person or group a key (see the example in config.toml) and it shows their presence dot and
+  turns purple with "new" while their chat is unread. Unread chats from people without a key
+  appear on the second row by themselves.
 - **Call page**: mute, camera, raise hand, share and leave, lit to show whether mute and
   camera are on, and the people in the call. Hold **Raise hand** for half a second for the
   meeting reactions (Like, Love, Applause, Laugh, Surprised), then tap one.

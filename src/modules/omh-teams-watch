@@ -12,7 +12,8 @@ and draws:
           with no Linux call but the Windows PC's Teams in one (omh-winaudio, via omh-mics), it
           shows that call marked "Windows"; a tap brings its meeting up there and opens Call here,
           which then drives the Windows call (omh-winaudio commands; kick sends teams_kick);
-  People  each person's key with a presence dot, a purple frame plus "new" while their chat
+  People  (with no People keys in config.toml, the most recent chats fill the page instead)
+          each person's key with a presence dot, a purple frame plus "new" while their chat
           is unread, and a green frame plus "in call" while they are in your call; people in
           the call who have no key fill the spare keys (11..13), after unread chats that
           have no key (newest first; a press opens them);
@@ -587,8 +588,17 @@ def main():
                 group = chat not in st["presence"]  # a group chat (or a person Teams shows no presence for)
                 out[i] = ("key", {"label": short_name(chat, group), "background": "#000000", "image": avatar(chat, group)},
                           {"frame": (0.36, 0.37, 0.78), "note": "new"})
-            for i, caller in zip(spare, sorted(in_call)):
+            spare = list(spare)
+            callers = sorted(in_call)
+            for i, caller in zip(spare, callers):
                 out[i] = ("key", {"label": short_name(caller), "background": "#000000", "image": avatar(caller)}, {"frame": (0.20, 0.62, 0.30)})
+            if not people_keys:  # nobody set up yet: the most recent chats fill the page, in Teams' order
+                shown = set(people_chat.values())
+                for chat, i in zip([c for c in st["chats"] if c not in shown], spare[len(callers):]):
+                    people_chat[i] = chat
+                    group = chat not in st["presence"]
+                    out[i] = ("key", {"label": short_name(chat, group), "background": "#000000", "image": avatar(chat, group)},
+                              {"dot": st["presence"].get(chat)})
         elif view == "call" and (st["in_call"] or win):
             cs = st if st["in_call"] else win  # the Linux call first, else the Windows PC's
             call_people.clear()
